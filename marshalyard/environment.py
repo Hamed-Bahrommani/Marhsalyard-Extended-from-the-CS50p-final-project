@@ -1,42 +1,15 @@
 """Phase-2 environment checks (spec 5.3): facts about the disk, read-only.
 
 Uses only lstat and realpath through the FileSystem port. Issues come back in the
-same shape as parse_config's, so the CLI can merge them. The no-replace capability
-check needs the real system and belongs to M3.
+same shape as parse_config's, so the CLI can merge them.
 """
-
-from dataclasses import dataclass
 
 from marshalyard.canonical import containing_root
 from marshalyard.filesystem import FileKind, FileSystem, FsError
 from marshalyard.models import AbsPath, Config, Issue, Severity
 
-
-@dataclass(frozen=True, slots=True)
-class _Walk:
-    status: str  # "ok", "missing", "link", "not_directory", "error"
-    device: int
-    detail: str = ""
-
-
-def _walk(fs: FileSystem, root: AbsPath, root_device: int, target: AbsPath) -> _Walk:
-    """Walk `target` one component at a time below its containing root."""
-    current = root
-    device = root_device
-    for part in target.parts[len(root.parts) :]:
-        current = current / part
-        try:
-            info = fs.lstat(current)
-        except FsError as exc:
-            return _Walk("error", device, exc.reason)
-        if info is None:
-            return _Walk("missing", device)
-        if info.kind is FileKind.SYMLINK or info.reparse_point:
-            return _Walk("link", device)
-        if info.kind is not FileKind.DIRECTORY:
-            return _Walk("not_directory", device)
-        device = info.dev
-    return _Walk("ok", device)
+from marshalyard.dirsafety import Walk as _Walk
+from marshalyard.dirsafety import walk_chain as _walk
 
 
 def _escapes(fs: FileSystem, target: AbsPath, real_root: AbsPath) -> bool:
@@ -124,5 +97,12 @@ def check_environment(fs: FileSystem, config: Config) -> tuple[Issue, ...]:
                 "the source and the destination are on different devices; files will be refused",
                 Severity.WARNING,
             )
+
+    if not fs.supports_no_replace:
+        add(
+            "ENV_NOREPLACE_UNAVAILABLE",
+            "environment",
+            "this system cannot guarantee a no-replace rename, so files cannot be moved safely",
+        )
 
     return tuple(sorted(issues, key=lambda issue: (issue.location, issue.code)))

@@ -57,6 +57,7 @@ def test_root_that_is_a_file():
 
 def test_root_without_usable_identity():
     class ZeroIdentity(MemoryFileSystem):
+        supports_no_replace = True
         def lstat(self, path):
             info = super().lstat(path)
             return None if info is None else dataclasses.replace(info, dev=0, ino=0, nlink=0)
@@ -226,7 +227,7 @@ def test_the_module_uses_exactly_the_expected_codes():
     assert set(re.findall(r'"(ENV_[A-Z_]+)"', source)) == {
         "ENV_ROOT_MISSING", "ENV_ROOT_NOT_DIRECTORY", "ENV_SOURCE_MISSING",
         "ENV_SOURCE_NOT_DIRECTORY", "ENV_ESCAPES_ROOT", "ENV_LINK_IN_PATH",
-        "ENV_IDENTITY_UNAVAILABLE", "ENV_CROSS_DEVICE",
+        "ENV_IDENTITY_UNAVAILABLE", "ENV_CROSS_DEVICE", "ENV_NOREPLACE_UNAVAILABLE",
     }
 
 

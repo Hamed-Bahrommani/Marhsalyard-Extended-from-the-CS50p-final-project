@@ -80,6 +80,12 @@ class FileSystem(Protocol):
     
     def move_no_clobber(self, src: AbsPath, dst: AbsPath) -> None: ...
 
+    @property
+    def supports_no_replace(self) -> bool: ...
+
+    def make_directory(self, path: AbsPath) -> None: ...
+
+
 class SourceMissing(FsError):
     """move_no_clobber: the source is not there."""
 
@@ -90,3 +96,7 @@ class DestinationExists(FsError):
 
 class NoReplaceUnsupported(FsError):
     """move_no_clobber: this platform or filesystem cannot guarantee a no-replace rename."""
+
+
+class AlreadyExists(FsError):
+    """make_directory: something (a directory, file or link) already occupies the path."""

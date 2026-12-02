@@ -19,6 +19,7 @@ from marshalyard.filesystem import (
     NoReplaceUnsupported,
     SourceMissing,
     StatInfo,
+    AlreadyExists,
 )
 from marshalyard.models import AbsPath, Flavor
 
@@ -225,3 +226,19 @@ class RealFileSystem:
             if self.lstat(dst) is not None:
                 raise DestinationExists(dst, "destination already exists") from None
             raise FsError(dst, _reason(exc)) from None
+
+    @property
+    def supports_no_replace(self) -> bool:
+        return os.name == "nt" or _renameat2() is not None
+
+    def make_directory(self, path: AbsPath) -> None:
+        self._check(path)
+        try:
+            os.mkdir(str(path))  # one level, default permissions (D8); never makedirs
+        except FileExistsError:
+            raise AlreadyExists(path, "already exists") from None
+        except (FileNotFoundError, NotADirectoryError):
+            raise FsError(path, "the parent directory does not exist or is not a directory") from None
+        except (OSError, ValueError) as exc:
+            raise FsError(path, _reason(exc)) from None
+

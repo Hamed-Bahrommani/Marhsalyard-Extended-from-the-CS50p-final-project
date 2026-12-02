@@ -9,7 +9,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath, PureWindowsPath
 
-from marshalyard.filesystem import DestinationExists, FileKind, FsError, SourceMissing, StatInfo
+from marshalyard.filesystem import (
+    AlreadyExists,
+    DestinationExists,
+    FileKind,
+    FsError,
+    NoReplaceUnsupported,
+    SourceMissing,
+    StatInfo,
+)
 from marshalyard.models import AbsPath, Flavor
 
 MAX_LINK_DEPTH = 40
@@ -37,8 +45,8 @@ class _Handle:
         self._node = node
         self._pos = 0
         self._closed = False
-        self.mutations: list[tuple[str, AbsPath, AbsPath]] = []  # successful changes only
-
+        self.mutations: list[tuple] = []  # ("move", src, dst) / ("mkdir", path); successes only
+        self.supports_no_replace = True
     def _live(self) -> None:
         if self._closed:
             raise FsError(self._path, "handle is closed")
@@ -62,6 +70,9 @@ class _Handle:
 
 
 class MemoryFileSystem:
+    
+    supports_no_replace = True  # tests can set it to False on an instance
+
     def __init__(self, flavor: Flavor = Flavor.POSIX, default_mtime_ns: int = 1_000_000_000_000) -> None:
         self._flavor = flavor
         self._path_type = PureWindowsPath if flavor is Flavor.WINDOWS else PurePosixPath
@@ -116,6 +127,8 @@ class MemoryFileSystem:
         self._check(src)
         self._check(dst)
         self._enter("move_no_clobber", src)
+        if not self.supports_no_replace:
+            raise NoReplaceUnsupported(dst, "no-replace rename is not supported")
         node = self._resolve(src, follow_final=False)
         if node is None:
             raise SourceMissing(src, "no such file")
@@ -137,6 +150,21 @@ class MemoryFileSystem:
         del source_dir.children[self._key(src.parts[-1])]
         target_dir.children[key] = (dst.parts[-1], node)  # same node: identity, mtime, nlink kept
         self.mutations.append(("move", src, dst))
+
+
+    def make_directory(self, path: AbsPath) -> None:
+        self._check(path)
+        self._enter("make_directory", path)
+        if len(path.parts) < 2:
+            raise AlreadyExists(path, "a root already exists")
+        parent = self._resolve(path.parent, follow_final=True)
+        if parent is None or parent.kind is not FileKind.DIRECTORY:
+            raise FsError(path, "the parent directory does not exist or is not a directory")
+        key = self._key(path.parts[-1])
+        if key in parent.children:
+            raise AlreadyExists(path, "already exists")
+        parent.children[key] = (path.parts[-1], self._new(FileKind.DIRECTORY, parent.dev, None))
+        self.mutations.append(("mkdir", path))
 
     # ------------------------------------------------------------ fault and race injection
 
