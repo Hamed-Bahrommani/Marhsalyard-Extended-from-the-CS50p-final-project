@@ -10,16 +10,19 @@ import functools
 import os
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import PurePosixPath, PureWindowsPath
 
+from marshalyard.dirsafety import checked_move, file_parts
 from marshalyard.filesystem import (
+    AlreadyExists,
     DestinationExists,
     FileKind,
     FsError,
     NoReplaceUnsupported,
     SourceMissing,
     StatInfo,
-    AlreadyExists,
+    UnsafePath,
 )
 from marshalyard.models import AbsPath, Flavor
 
@@ -27,6 +30,7 @@ _O_BINARY = getattr(os, "O_BINARY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _HIDDEN_MASK = getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0) | getattr(stat, "FILE_ATTRIBUTE_SYSTEM", 0)
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 
@@ -57,6 +61,9 @@ def _stat_info(st: os.stat_result) -> StatInfo:
 def _reason(exc: BaseException) -> str:
     return getattr(exc, "strerror", None) or type(exc).__name__
 
+
+# ------------------------------------------------------------ no-replace rename
+
 _AT_FDCWD = -100
 _RENAME_NOREPLACE = 1
 
@@ -75,6 +82,20 @@ def _renameat2():
     return function
 
 
+def _renameat2_call(src_dirfd: int, src: str, dst_dirfd: int, dst: str) -> None:
+    """renameat2(RENAME_NOREPLACE). FileExistsError: dst exists. NotImplementedError: unsupported."""
+    function = _renameat2()
+    if function is None:
+        raise NotImplementedError("no atomic no-replace rename is available on this platform")
+    ctypes.set_errno(0)
+    if function(src_dirfd, os.fsencode(src), dst_dirfd, os.fsencode(dst), _RENAME_NOREPLACE) == 0:
+        return
+    code = ctypes.get_errno()
+    if code in (errno.EINVAL, errno.ENOSYS):
+        raise NotImplementedError("this filesystem does not support RENAME_NOREPLACE")
+    raise OSError(code, os.strerror(code))  # EEXIST becomes FileExistsError automatically
+
+
 def _native_rename(src: str, dst: str) -> None:
     """Atomic rename that never replaces an existing destination, or raise.
 
@@ -84,16 +105,84 @@ def _native_rename(src: str, dst: str) -> None:
     if os.name == "nt":
         os.rename(src, dst)  # MoveFileEx without REPLACE_EXISTING: fails if dst exists
         return
-    function = _renameat2()
-    if function is None:
-        raise NotImplementedError("no atomic no-replace rename is available on this platform")
-    ctypes.set_errno(0)
-    if function(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE) == 0:
-        return
-    code = ctypes.get_errno()
-    if code in (errno.EINVAL, errno.ENOSYS):
-        raise NotImplementedError("this filesystem does not support RENAME_NOREPLACE")
-    raise OSError(code, os.strerror(code))  # EEXIST becomes FileExistsError automatically
+    _renameat2_call(_AT_FDCWD, src, _AT_FDCWD, dst)
+
+
+def _translate(
+    exc: BaseException,
+    src: AbsPath,
+    dst: AbsPath,
+    source_present: Callable[[], bool],
+    destination_present: Callable[[], bool],
+) -> FsError:
+    """Map a failed no-replace rename to the port's typed errors."""
+    if isinstance(exc, NotImplementedError):
+        return NoReplaceUnsupported(dst, str(exc))
+    if isinstance(exc, FileExistsError):
+        return DestinationExists(dst, "destination already exists")
+    if isinstance(exc, FileNotFoundError):
+        if not source_present():
+            return SourceMissing(src, "the source disappeared")
+        return FsError(dst, "destination directory does not exist")
+    if isinstance(exc, OSError):
+        if exc.errno == errno.EXDEV:
+            return FsError(dst, "source and destination are on different devices")
+        if destination_present():
+            return DestinationExists(dst, "destination already exists")
+        return FsError(dst, _reason(exc))
+    raise exc
+
+
+# ------------------------------------------------------------ descriptor-relative walk (Linux, D5)
+
+_DIR_FLAGS = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+
+
+def _can_walk_by_descriptor() -> bool:
+    return (
+        sys.platform.startswith("linux")
+        and os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+        and _renameat2() is not None
+    )
+
+
+def _open_chain(root_path: str, parts: tuple[str, ...], where: AbsPath) -> int:
+    """Open the directory root/parts one component at a time, never following a link.
+
+    The root path itself is already a resolved real path. Every later component is opened
+    relative to its parent's descriptor with O_NOFOLLOW, so the descriptor returned refers
+    to a real directory chain even if the path is swapped afterwards.
+    """
+    try:
+        fd = os.open(root_path, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    except OSError as exc:
+        raise UnsafePath(where, f"the containing root cannot be opened: {_reason(exc)}") from None
+    try:
+        for part in parts:
+            try:
+                child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise UnsafePath(where, f"{part!r} is a link or not a directory") from None
+                if exc.errno == errno.ENOENT:
+                    raise UnsafePath(where, f"{part!r} does not exist") from None
+                raise UnsafePath(where, f"cannot open {part!r}: {_reason(exc)}") from None
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _present(dirfd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+    except OSError:
+        return False
+    return True
 
 
 class _RealHandle:
@@ -141,6 +230,10 @@ class RealFileSystem:
     @property
     def flavor(self) -> Flavor:
         return self._flavor
+
+    @property
+    def supports_no_replace(self) -> bool:
+        return os.name == "nt" or _renameat2() is not None
 
     def _check(self, path: AbsPath) -> None:
         if type(path) is not self._path_type or not path.is_absolute():
@@ -212,24 +305,61 @@ class RealFileSystem:
             raise DestinationExists(dst, "destination already exists")
         try:
             _native_rename(str(src), str(dst))  # the atomic step: this is the real guarantee
-        except NotImplementedError as exc:
-            raise NoReplaceUnsupported(dst, str(exc)) from None
-        except FileExistsError:
-            raise DestinationExists(dst, "destination already exists") from None
-        except FileNotFoundError:
-            if self.lstat(src) is None:
-                raise SourceMissing(src, "the source disappeared") from None
-            raise FsError(dst, "destination directory does not exist") from None
-        except OSError as exc:
-            if exc.errno == errno.EXDEV:
-                raise FsError(dst, "source and destination are on different devices") from None
-            if self.lstat(dst) is not None:
-                raise DestinationExists(dst, "destination already exists") from None
-            raise FsError(dst, _reason(exc)) from None
+        except (NotImplementedError, OSError) as exc:
+            raise _translate(
+                exc,
+                src,
+                dst,
+                lambda: self.lstat(src) is not None,
+                lambda: self.lstat(dst) is not None,
+            ) from None
 
-    @property
-    def supports_no_replace(self) -> bool:
-        return os.name == "nt" or _renameat2() is not None
+    def move_no_clobber_below(self, src_root: AbsPath, src: AbsPath, dst_root: AbsPath, dst: AbsPath) -> None:
+        """Move `src` (below `src_root`) to `dst` (below `dst_root`), never replacing anything.
+
+        Both parent chains must be real directories below their roots, or UnsafePath is
+        raised and nothing moves. On Linux both chains are walked by descriptor and the
+        rename uses those descriptors, so a directory swapped for a link after the walk
+        cannot redirect the move (D5). Elsewhere the chains are verified by path just
+        before the move (D4); the swap window there is a documented residual.
+        """
+        for path in (src_root, src, dst_root, dst):
+            self._check(path)
+        if not _can_walk_by_descriptor():
+            checked_move(self, src_root, src, dst_root, dst)
+            return
+        src_dirs, src_name = file_parts(src_root, src)
+        dst_dirs, dst_name = file_parts(dst_root, dst)
+        src_base = str(self.realpath(src_root))
+        dst_base = str(self.realpath(dst_root))
+        src_fd = dst_fd = -1
+        try:
+            src_fd = _open_chain(src_base, src_dirs, src)
+            dst_fd = _open_chain(dst_base, dst_dirs, dst)
+            try:
+                info = os.stat(src_name, dir_fd=src_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                raise SourceMissing(src, "no such file") from None
+            except OSError as exc:
+                raise FsError(src, _reason(exc)) from None
+            if stat.S_ISLNK(info.st_mode):
+                raise FsError(src, "refusing to move a symlink")
+            if not stat.S_ISREG(info.st_mode):
+                raise FsError(src, "not a regular file")
+            try:
+                _renameat2_call(src_fd, src_name, dst_fd, dst_name)
+            except (NotImplementedError, OSError) as exc:
+                raise _translate(
+                    exc,
+                    src,
+                    dst,
+                    lambda: _present(src_fd, src_name),
+                    lambda: _present(dst_fd, dst_name),
+                ) from None
+        finally:
+            for fd in (src_fd, dst_fd):
+                if fd >= 0:
+                    os.close(fd)
 
     def make_directory(self, path: AbsPath) -> None:
         self._check(path)
@@ -241,4 +371,3 @@ class RealFileSystem:
             raise FsError(path, "the parent directory does not exist or is not a directory") from None
         except (OSError, ValueError) as exc:
             raise FsError(path, _reason(exc)) from None
-

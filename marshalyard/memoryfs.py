@@ -19,6 +19,7 @@ from marshalyard.filesystem import (
     StatInfo,
 )
 from marshalyard.models import AbsPath, Flavor
+from marshalyard.dirsafety import checked_move
 
 MAX_LINK_DEPTH = 40
 
@@ -150,6 +151,12 @@ class MemoryFileSystem:
         del source_dir.children[self._key(src.parts[-1])]
         target_dir.children[key] = (dst.parts[-1], node)  # same node: identity, mtime, nlink kept
         self.mutations.append(("move", src, dst))
+
+
+    def move_no_clobber_below(self, src_root: AbsPath, src: AbsPath, dst_root: AbsPath, dst: AbsPath) -> None:
+        self._check(src_root)
+        self._check(dst_root)
+        checked_move(self, src_root, src, dst_root, dst)
 
 
     def make_directory(self, path: AbsPath) -> None:

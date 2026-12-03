@@ -1,4 +1,4 @@
-"""Directory-safety checks and creation (spec 7.5 D1-D4, D6, D8), over the FileSystem port only.
+"""Directory-safety checks and creation (spec 7.5 D1-D5), over the FileSystem port only.
 
 Everything here works one path component at a time below a containing root. The root is
 never created. A symlink, junction or reparse point below the root is never followed.
@@ -7,17 +7,8 @@ never created. A symlink, junction or reparse point below the root is never foll
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from marshalyard.filesystem import AlreadyExists, FileKind, FileSystem, FsError, StatInfo
+from marshalyard.filesystem import AlreadyExists, FileKind, FileSystem, FsError, StatInfo, UnsafePath
 from marshalyard.models import AbsPath
-
-
-class UnsafePath(Exception):
-    """A path that cannot be shown safe. The executor records this as PATH_UNSAFE."""
-
-    def __init__(self, path: AbsPath, reason: str) -> None:
-        super().__init__(f"{path}: {reason}")
-        self.path = path
-        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +49,14 @@ def _below(root: AbsPath, target: AbsPath) -> tuple[str, ...]:
     if any(part in ("", ".", "..") for part in parts):
         raise UnsafePath(target, "the path contains a relative component")
     return parts
+
+
+def file_parts(root: AbsPath, path: AbsPath) -> tuple[tuple[str, ...], str]:
+    """Split a file path below its root into (directory components, file name)."""
+    parts = _below(root, path)
+    if not parts:
+        raise UnsafePath(path, "the path is the containing root itself, not a file below it")
+    return parts[:-1], parts[-1]
 
 
 def _real_root(fs: FileSystem, root: AbsPath) -> tuple[AbsPath, int]:
@@ -146,3 +145,16 @@ def ensure_directories(
         if on_created is not None:
             on_created(current)
     return tuple(created)
+
+
+def checked_move(fs: FileSystem, src_root: AbsPath, src: AbsPath, dst_root: AbsPath, dst: AbsPath) -> None:
+    """D4: verify both parent chains, then move. The path-based fallback (Windows, fakes).
+
+    A third party that swaps a parent directory between the check and the rename is not
+    prevented here; that window is documented. Linux closes it by descriptor (D5).
+    """
+    file_parts(src_root, src)
+    file_parts(dst_root, dst)
+    verify_chain(fs, src_root, src.parent)
+    verify_chain(fs, dst_root, dst.parent)
+    fs.move_no_clobber(src, dst)

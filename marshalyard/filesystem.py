@@ -80,6 +80,8 @@ class FileSystem(Protocol):
     
     def move_no_clobber(self, src: AbsPath, dst: AbsPath) -> None: ...
 
+    def move_no_clobber_below(self, src_root: AbsPath, src: AbsPath, dst_root: AbsPath, dst: AbsPath) -> None: ...
+
     @property
     def supports_no_replace(self) -> bool: ...
 
@@ -100,3 +102,12 @@ class NoReplaceUnsupported(FsError):
 
 class AlreadyExists(FsError):
     """make_directory: something (a directory, file or link) already occupies the path."""
+
+
+class UnsafePath(Exception):
+    """A path that cannot be shown safe. The executor records this as PATH_UNSAFE."""
+
+    def __init__(self, path: AbsPath, reason: str) -> None:
+        super().__init__(f"{path}: {reason}")
+        self.path = path
+        self.reason = reason
